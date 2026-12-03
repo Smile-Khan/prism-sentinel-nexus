@@ -1,9 +1,12 @@
 package com.sentinel.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sentinel.dto.TicketSoldEvent;
 import com.sentinel.exception.SeatNotFoundException;
+import com.sentinel.model.OutboxEvent;
 import com.sentinel.model.Seat;
-import com.sentinel.producer.BookingEventProducer;
+import com.sentinel.repository.OutboxEventRepository;
 import com.sentinel.repository.SeatRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -13,6 +16,7 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 
 @Slf4j
@@ -21,12 +25,14 @@ import java.util.concurrent.TimeUnit;
 public class BookingService {
 
     private final SeatRepository seatRepository;
+    private final OutboxEventRepository outboxRepository;
     private final RedissonClient redissonClient;
-    private final BookingEventProducer eventProducer;
     private final TransactionTemplate transactionTemplate;
+    private final ObjectMapper objectMapper;
 
     private static final long LOCK_WAIT_TIME = 5;
     private static final long LOCK_LEASE_TIME = 10;
+    private static final String TOPIC_TICKETING = "sentinel.public.ticketing";
 
     public ReservationResult reserveSeat(Long seatId) {
         // Fast reject before hitting Redis so already-sold seats don't pile up on the lock.
@@ -39,7 +45,6 @@ public class BookingService {
 
         final String lockKey = "lock:seat:" + seatId;
         final RLock lock = redissonClient.getLock(lockKey);
-        ReservationResult result;
 
         try {
             if (!lock.tryLock(LOCK_WAIT_TIME, LOCK_LEASE_TIME, TimeUnit.SECONDS)) {
@@ -48,9 +53,9 @@ public class BookingService {
             }
 
             try {
-                // TransactionTemplate guarantees the commit lands before finally releases the lock.
+                // TransactionTemplate guarantees both Seat and OutboxEvent commit before unlock.
                 Boolean committed = transactionTemplate.execute(status -> reserveInDb(seatId));
-                result = Boolean.TRUE.equals(committed)
+                return Boolean.TRUE.equals(committed)
                         ? ReservationResult.SUCCESS
                         : ReservationResult.ALREADY_RESERVED;
             } finally {
@@ -66,18 +71,6 @@ public class BookingService {
             log.warn("Optimistic locking conflict for SeatID: {}", seatId);
             return ReservationResult.ALREADY_RESERVED;
         }
-
-        // Publish outside the lock so producer init or broker latency doesn't stall waiters.
-        // Kept non-fatal for now; the outbox will close this dual-write gap properly.
-        if (result == ReservationResult.SUCCESS) {
-            try {
-                eventProducer.emit(TicketSoldEvent.create(seatId));
-            } catch (Exception e) {
-                log.error("Kafka emit failed after DB commit for SeatID: {}", seatId, e);
-            }
-        }
-
-        return result;
     }
 
     private boolean reserveInDb(Long seatId) {
@@ -88,9 +81,29 @@ public class BookingService {
                     }
                     seat.setReserved(true);
                     seatRepository.save(seat);
-                    log.info("Reservation persisted for SeatID: {}", seatId);
+
+                    TicketSoldEvent event = TicketSoldEvent.create(seatId);
+                    OutboxEvent outbox = OutboxEvent.builder()
+                            .aggregateId(String.valueOf(seatId))
+                            .topic(TOPIC_TICKETING)
+                            .payload(serializeEvent(event))
+                            .status(OutboxEvent.OutboxStatus.PENDING)
+                            .attempts(0)
+                            .createdAt(Instant.now())
+                            .build();
+                    outboxRepository.save(outbox);
+
+                    log.info("Reservation and outbox event persisted for SeatID: {}", seatId);
                     return true;
                 })
                 .orElseThrow(() -> new SeatNotFoundException("Seat ID not found: " + seatId));
+    }
+
+    private String serializeEvent(TicketSoldEvent event) {
+        try {
+            return objectMapper.writeValueAsString(event);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize TicketSoldEvent for SeatID: " + event.seatId(), e);
+        }
     }
 }
