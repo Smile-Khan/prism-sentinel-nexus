@@ -35,37 +35,31 @@ public class SentinelIngestor {
     @Transactional
     @KafkaListener(topics = "sentinel.public.ticketing", groupId = "prism-ingest-group")
     public void ingestSentinelSignal(@Payload String message,
-                                     @Header(KafkaHeaders.RECEIVED_KEY) String seatId) {
-        try {
-            log.info("⚡ [Prism] Signal Received for Seat: {}", seatId);
+                                     @Header(KafkaHeaders.RECEIVED_KEY) String seatId) throws JsonProcessingException {
+        log.info("⚡ [Prism] Signal Received for Seat: {}", seatId);
 
-            // 1. Parse the Raw JSON
-            JsonNode root = objectMapper.readTree(message);
-            String status = root.path("status").asText("UNKNOWN");
-            String timestamp = root.path("timestamp").asText();
+        // 1. Parse the Raw JSON
+        JsonNode root = objectMapper.readTree(message);
+        String status = root.path("status").asText("UNKNOWN");
+        String timestamp = root.path("timestamp").asText();
 
-            // 2. Map to Prism's Generic Domain Entity
-            // We turn a specific "Ticket Sold" into a generic "Discovery Event"
-            Event prismEvent = Event.builder()
-                    .title("Seat Reservation: " + seatId)
-                    .category("TICKETING")
-                    .status(Event.EventStatus.RECEIVED)
-                    .metadata(Map.of(
-                            "source", "SENTINEL",
-                            "external_status", status,
-                            "seat_id", seatId,
-                            "occurred_at", timestamp
-                    ))
-                    .build();
+        // 2. Map to Prism's Generic Domain Entity
+        // We turn a specific "Ticket Sold" into a generic "Discovery Event"
+        Event prismEvent = Event.builder()
+                .title("Seat Reservation: " + seatId)
+                .category("TICKETING")
+                .status(Event.EventStatus.RECEIVED)
+                .metadata(Map.of(
+                        "source", "SENTINEL",
+                        "external_status", status,
+                        "seat_id", seatId,
+                        "occurred_at", timestamp
+                ))
+                .build();
 
-            // 3. Persist to Postgres (Triggering Debezium -> Elasticsearch)
-            eventRepository.save(prismEvent);
+        // 3. Persist to Postgres (Triggering Debezium -> Elasticsearch)
+        eventRepository.save(prismEvent);
 
-            log.info("💾 [Prism] Signal persisted. Event ID: {}", prismEvent.getId());
-
-        } catch (JsonProcessingException e) {
-            log.error("❌ [Prism] Malformed Payload: {}", message, e);
-            // In Production: Send to Dead Letter Queue (DLQ)
-        }
+        log.info("💾 [Prism] Signal persisted. Event ID: {}", prismEvent.getId());
     }
 }
