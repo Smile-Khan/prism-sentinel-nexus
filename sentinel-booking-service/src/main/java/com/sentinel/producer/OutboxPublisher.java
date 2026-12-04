@@ -4,6 +4,7 @@ import com.sentinel.model.OutboxEvent;
 import com.sentinel.repository.OutboxEventRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -17,6 +18,9 @@ public class OutboxPublisher {
 
     private final OutboxEventRepository outboxRepository;
     private final BookingEventProducer eventProducer;
+
+    @Value("${outbox.max-attempts:5}")
+    private int maxAttempts;
 
     @Scheduled(fixedDelay = 1000)
     public void publishPendingEvents() {
@@ -38,12 +42,22 @@ public class OutboxPublisher {
                 log.warn("Outbox relay interrupted while publishing event {}", event.getId());
                 break;
             } catch (Exception e) {
-                event.setAttempts(event.getAttempts() + 1);
+                int attempts = event.getAttempts() + 1;
+                event.setAttempts(attempts);
                 event.setLastError(e.getMessage());
+
+                if (attempts >= maxAttempts) {
+                    event.setStatus(OutboxEvent.OutboxStatus.FAILED);
+                    outboxRepository.save(event);
+                    log.error("Outbox event {} for SeatID: {} exceeded {} attempts; marked FAILED.",
+                            event.getId(), event.getAggregateId(), maxAttempts, e);
+                    // Move on so one permanently broken record can't block subsequent rows.
+                    continue;
+                }
+
                 outboxRepository.save(event);
-                log.error("Outbox publish failed for SeatID: {} (attempt {}). Will retry on next poll.",
-                        event.getAggregateId(), event.getAttempts(), e);
-                // Stop this batch if the broker is down rather than timing out on every remaining row.
+                log.error("Outbox publish failed for SeatID: {} (attempt {}/{}). Will retry on next poll.",
+                        event.getAggregateId(), attempts, maxAttempts, e);
                 break;
             }
         }

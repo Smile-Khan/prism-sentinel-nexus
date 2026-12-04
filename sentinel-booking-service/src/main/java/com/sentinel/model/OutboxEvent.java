@@ -48,6 +48,6 @@ public class OutboxEvent {
     private Instant publishedAt;
 
     public enum OutboxStatus {
-        PENDING, PUBLISHED
+        PENDING, PUBLISHED, FAILED
     }
 }
