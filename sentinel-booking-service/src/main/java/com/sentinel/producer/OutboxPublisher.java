@@ -5,6 +5,7 @@ import com.sentinel.repository.OutboxEventRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Pageable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -19,18 +20,22 @@ public class OutboxPublisher {
     private final OutboxEventRepository outboxRepository;
     private final BookingEventProducer eventProducer;
 
-    @Value("${outbox.max-attempts:5}")
+    @Value("${outbox.max-attempts:8}")
     private int maxAttempts;
 
     @Scheduled(fixedDelay = 1000)
     public void publishPendingEvents() {
-        List<OutboxEvent> pending = outboxRepository.findTop50ByStatusOrderByCreatedAtAsc(OutboxEvent.OutboxStatus.PENDING);
-        if (pending.isEmpty()) {
+        List<OutboxEvent> ready = outboxRepository.findReadyToPublish(
+                OutboxEvent.OutboxStatus.PENDING,
+                Instant.now(),
+                Pageable.ofSize(50)
+        );
+        if (ready.isEmpty()) {
             return;
         }
 
         // Kept outside a wrapping @Transactional so slow broker calls don't hold a DB connection open.
-        for (OutboxEvent event : pending) {
+        for (OutboxEvent event : ready) {
             try {
                 eventProducer.publishSync(event.getTopic(), event.getAggregateId(), event.getPayload());
                 event.setStatus(OutboxEvent.OutboxStatus.PUBLISHED);
@@ -51,13 +56,15 @@ public class OutboxPublisher {
                     outboxRepository.save(event);
                     log.error("Outbox event {} for SeatID: {} exceeded {} attempts; marked FAILED.",
                             event.getId(), event.getAggregateId(), maxAttempts, e);
-                    // Move on so one permanently broken record can't block subsequent rows.
                     continue;
                 }
 
+                // Exponential backoff (5s, 10s, 20s, 40s, 60s...) so short outages don't burn retries.
+                long delaySeconds = Math.min(60L, 5L * (1L << Math.min(attempts - 1, 10)));
+                event.setNextRetryAt(Instant.now().plusSeconds(delaySeconds));
                 outboxRepository.save(event);
-                log.error("Outbox publish failed for SeatID: {} (attempt {}/{}). Will retry on next poll.",
-                        event.getAggregateId(), attempts, maxAttempts, e);
+                log.error("Outbox publish failed for SeatID: {} (attempt {}/{}). Next retry in {}s.",
+                        event.getAggregateId(), attempts, maxAttempts, delaySeconds, e);
                 break;
             }
         }

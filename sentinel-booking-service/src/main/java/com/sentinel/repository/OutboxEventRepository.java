@@ -1,6 +1,7 @@
 package com.sentinel.repository;
 
 import com.sentinel.model.OutboxEvent;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -15,7 +16,17 @@ import java.util.UUID;
 @Repository
 public interface OutboxEventRepository extends JpaRepository<OutboxEvent, UUID> {
 
-    List<OutboxEvent> findTop50ByStatusOrderByCreatedAtAsc(OutboxEvent.OutboxStatus status);
+    @Query("""
+            SELECT o FROM OutboxEvent o
+            WHERE o.status = :status
+              AND (o.nextRetryAt IS NULL OR o.nextRetryAt <= :now)
+            ORDER BY o.createdAt ASC
+            """)
+    List<OutboxEvent> findReadyToPublish(
+            @Param("status") OutboxEvent.OutboxStatus status,
+            @Param("now") Instant now,
+            Pageable pageable
+    );
 
     @Modifying
     @Transactional

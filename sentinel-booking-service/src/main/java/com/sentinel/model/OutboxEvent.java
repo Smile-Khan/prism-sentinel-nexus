@@ -9,7 +9,7 @@ import java.util.UUID;
 @Entity
 @Table(
         name = "outbox_events",
-        indexes = @Index(name = "idx_outbox_status_created", columnList = "status, created_at")
+        indexes = @Index(name = "idx_outbox_status_retry_created", columnList = "status, next_retry_at, created_at")
 )
 @Getter
 @Setter
@@ -43,6 +43,9 @@ public class OutboxEvent {
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
+
+    @Column(name = "next_retry_at")
+    private Instant nextRetryAt;
 
     @Column(name = "published_at")
     private Instant publishedAt;
